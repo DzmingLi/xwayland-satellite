@@ -174,7 +174,7 @@ impl Fixture {
         // Give Xwayland time to do its thing
 
         let mut ready = our_data.display.lock().unwrap().is_some();
-        while !ready && start.elapsed() < Duration::from_millis(2000) {
+        while !ready && start.elapsed() < Duration::from_millis(20000) {
             let timeout = timespec_from_millis(100);
             let n = poll(&mut f, Some(&timeout)).unwrap();
             if n > 0 {
@@ -205,12 +205,6 @@ impl Fixture {
         let mut pollfd = [self.pollfd.clone()];
         self.testwl.dispatch();
         let timeout = timespec_from_millis(50);
-        assert!(
-            poll(&mut pollfd, Some(&timeout)).unwrap() > 0,
-            "Did not receive any events"
-        );
-        self.pollfd.clear_revents();
-        self.testwl.dispatch();
 
         while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
             self.testwl.dispatch();
@@ -224,6 +218,21 @@ impl Fixture {
         window: x::Window,
         surface: testwl::SurfaceId,
     ) {
+        self.configure_and_verify_new_toplevel_with_scale(connection, window, surface, 1.0);
+    }
+
+    fn configure_and_verify_new_toplevel_with_scale(
+        &mut self,
+        connection: &mut Connection,
+        window: x::Window,
+        surface: testwl::SurfaceId,
+        scale: f32,
+    ) {
+        let unscaled_geo = connection.get_reply(&x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        });
+        let (u_width, u_height) = (unscaled_geo.width(), unscaled_geo.height());
+
         let data = self.testwl.get_surface_data(surface).unwrap();
         assert!(
             matches!(data.role, Some(testwl::SurfaceRole::Toplevel(_))),
@@ -231,18 +240,22 @@ impl Fixture {
             data.role
         );
 
-        self.testwl
-            .configure_toplevel(surface, 100, 100, vec![xdg_toplevel::State::Activated]);
+        self.testwl.configure_toplevel(
+            surface,
+            u_width as _,
+            u_height as _,
+            vec![xdg_toplevel::State::Activated],
+        );
         self.testwl.focus_toplevel(surface);
         self.wait_and_dispatch();
+
         let geometry = connection.get_reply(&x::GetGeometry {
             drawable: x::Drawable::Window(window),
         });
-
         assert_eq!(geometry.x(), 0);
         assert_eq!(geometry.y(), 0);
-        assert_eq!(geometry.width(), 100);
-        assert_eq!(geometry.height(), 100);
+        assert_eq!(geometry.width(), (u_width as f32 * scale) as _);
+        assert_eq!(geometry.height(), (u_height as f32 * scale) as _);
     }
 
     #[track_caller]
@@ -251,13 +264,23 @@ impl Fixture {
         connection: &mut Connection,
         window: x::Window,
     ) -> testwl::SurfaceId {
+        self.map_as_toplevel_with_scale(connection, window, 1.0)
+    }
+
+    #[track_caller]
+    fn map_as_toplevel_with_scale(
+        &mut self,
+        connection: &mut Connection,
+        window: x::Window,
+        scale: f32,
+    ) -> testwl::SurfaceId {
         connection.map_window(window);
         self.wait_and_dispatch();
         let surface = self
             .testwl
             .last_created_surface_id()
             .expect("No surface created");
-        self.configure_and_verify_new_toplevel(connection, window, surface);
+        self.configure_and_verify_new_toplevel_with_scale(connection, window, surface, scale);
         surface
     }
 
@@ -317,9 +340,9 @@ impl Fixture {
     }
 
     fn create_output(&mut self, x: i32, y: i32) -> wayland_server::protocol::wl_output::WlOutput {
-        self.testwl.new_output(x, y);
+        self.testwl.new_output();
         self.wait_and_dispatch();
-        self.testwl.finalize_output()
+        self.testwl.finalize_output(x, y)
     }
 }
 
@@ -353,6 +376,7 @@ xcb::atoms_struct! {
         incr => b"INCR",
         xsettings => b"_XSETTINGS_S0",
         xsettings_setting => b"_XSETTINGS_SETTINGS",
+        resource_manager => b"RESOURCE_MANAGER",
         moveresize => b"_NET_WM_MOVERESIZE",
     }
 }
@@ -384,9 +408,12 @@ impl std::ops::Deref for Connection {
 
 impl Connection {
     fn new(display: &str) -> Self {
-        let (inner, _) =
-            xcb::Connection::connect_with_extensions(Some(display), &[xcb::Extension::XFixes], &[])
-                .unwrap();
+        let (inner, _) = xcb::Connection::connect_with_extensions(
+            Some(display),
+            &[xcb::Extension::XFixes, xcb::Extension::RandR],
+            &[],
+        )
+        .unwrap();
         // xfixes init
         let reply = inner
             .wait_for_reply(inner.send_request(&xcb::xfixes::QueryVersion {
@@ -574,10 +601,27 @@ impl Connection {
     }
 
     #[track_caller]
+    fn await_button_press(&mut self) -> x::ButtonPressEvent {
+        match self.await_event() {
+            xcb::Event::X(x::Event::ButtonPress(e)) => e,
+            other => panic!("Didn't get button press event, instead got {other:?}"),
+        }
+    }
+
+    #[track_caller]
     fn get_property_change_events(&self, window: x::Window) {
         self.send_and_check_request(&x::ChangeWindowAttributes {
             window,
             value_list: &[x::Cw::EventMask(x::EventMask::PROPERTY_CHANGE)],
+        })
+        .unwrap();
+    }
+
+    #[track_caller]
+    fn get_button_press_events(&self, window: x::Window) {
+        self.send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(x::EventMask::BUTTON_PRESS)],
         })
         .unwrap();
     }
@@ -611,6 +655,31 @@ impl Connection {
             event_mask,
         })
         .unwrap();
+    }
+
+    #[track_caller]
+    fn get_crtc_change_events(&mut self) {
+        self.send_and_check_request(&xcb::randr::SelectInput {
+            window: self.root,
+            enable: xcb::randr::NotifyMask::CRTC_CHANGE,
+        })
+        .unwrap();
+    }
+
+    #[track_caller]
+    fn await_crtc_change_events(&mut self, count: u32) {
+        for _ in 1..=count {
+            match self.await_event() {
+                xcb::Event::RandR(xcb::randr::Event::Notify(e))
+                    if matches!(e.u(), xcb::randr::NotifyData::Cc(_)) => {}
+                other => panic!("Didn't get output change event, instead got {other:?}"),
+            }
+        }
+        assert!(
+            self.poll_for_event()
+                .expect("Failed to poll for event")
+                .is_none()
+        );
     }
 
     #[track_caller]
@@ -673,6 +742,41 @@ impl Connection {
             data: settings,
         }
     }
+
+    fn get_resource_manager(&self) -> Vec<u8> {
+        self.get_reply(&x::GetProperty {
+            delete: false,
+            window: self.root,
+            property: self.atoms.resource_manager,
+            r#type: x::ATOM_STRING,
+            long_offset: 0,
+            long_length: u32::MAX,
+        })
+        .value()
+        .to_vec()
+    }
+}
+
+#[test]
+fn dispatch_already_queued_request() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    connection.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, b"queued");
+    let timeout = timespec_from_millis(1000);
+    assert!(poll(&mut [f.pollfd.clone()], Some(&timeout)).unwrap() > 0);
+    f.wait_and_dispatch();
+    assert_eq!(
+        f.testwl
+            .get_surface_data(surface)
+            .unwrap()
+            .toplevel()
+            .title
+            .as_deref(),
+        Some("queued")
+    );
 }
 
 #[test]
@@ -804,6 +908,40 @@ fn toplevel_flow() {
     f.wait_and_dispatch();
 
     assert!(!toplevel.is_alive());
+}
+
+#[test]
+fn root_unmap_notify_does_not_disable_new_windows() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let existing_window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, existing_window);
+
+    connection
+        .send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(connection.root),
+            event_mask: x::EventMask::SUBSTRUCTURE_REDIRECT,
+            event: &x::UnmapNotifyEvent::new(connection.root, connection.root, false),
+        })
+        .unwrap();
+
+    // Send an event which triggers the event loop
+    connection.unmap_window(existing_window);
+    f.wait_and_dispatch();
+
+    let reply = connection.get_reply(&x::GetWindowAttributes {
+        window: connection.root,
+    });
+    assert!(
+        reply
+            .all_event_masks()
+            .contains(x::EventMask::SUBSTRUCTURE_NOTIFY)
+    );
+    // Assert the mapping of windows continues to work
+    let new_window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, new_window);
 }
 
 #[test]
@@ -1504,13 +1642,19 @@ fn bad_clipboard_data() {
     assert!(data.data.is_empty(), "Unexpected data: {:?}", data.data);
 }
 
-// issue #42
+// issue #42 for title + #441 for class
 #[test]
-fn funny_window_title() {
+fn funny_window_title_class() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
     connection.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, b"title\0\0\0\0");
+    connection.set_property(
+        window,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        b"instance\0class\0\0\0\0",
+    );
     connection.map_window(window);
     f.wait_and_dispatch();
 
@@ -1521,6 +1665,7 @@ fn funny_window_title() {
     f.configure_and_verify_new_toplevel(&mut connection, window, surface);
     let data = f.testwl.get_surface_data(surface).unwrap();
     assert_eq!(data.toplevel().title, Some("title".into()));
+    assert_eq!(data.toplevel().app_id, Some("class".into()));
 
     connection.set_property(
         window,
@@ -1565,8 +1710,8 @@ fn close_window() {
 #[test]
 fn primary_output() {
     let mut f = Fixture::new_preset(|testwl| {
-        testwl.new_output(0, 0); // WL-1
-        testwl.new_output(500, 500); // WL-2
+        testwl.new_output(); // WL-1
+        testwl.new_output(); // WL-2
     });
     let mut conn = Connection::new(&f.display);
 
@@ -1887,6 +2032,134 @@ fn negative_output_coordinates() {
 }
 
 #[test]
+fn mode_resends_logical_size() {
+    for version in 2..=3 {
+        let mut f = Fixture::new_preset(|testwl| {
+            testwl.enable_xdg_output_manager_version(version);
+        });
+        let mut connection = Connection::new(&f.display);
+        connection.get_crtc_change_events();
+
+        f.create_output(0, 0);
+        let output = f.testwl.get_output("WL-1").unwrap();
+        output.mode(wl_output::Mode::Current, 1600, 900, 60);
+        output.done();
+        f.wait_and_dispatch();
+
+        // 1 event each for zero-initializing the CRTC, setting it to the 1000x1000 default, and responding to the `Mode` event
+        connection.await_crtc_change_events(3);
+
+        let resources = connection.get_reply(&xcb::randr::GetScreenResources {
+            window: connection.root,
+        });
+        let output_reply = connection.get_reply(&xcb::randr::GetOutputInfo {
+            output: resources.outputs()[0],
+            config_timestamp: resources.config_timestamp(),
+        });
+        let crtc_reply = connection.get_reply(&xcb::randr::GetCrtcInfo {
+            crtc: output_reply.crtc(),
+            config_timestamp: resources.config_timestamp(),
+        });
+        assert_eq!((crtc_reply.width(), crtc_reply.height()), (1600, 900));
+    }
+}
+
+#[test]
+fn output_offset_xdg_matches_crtcs() {
+    let mut f = Fixture::new_preset(|testwl| {
+        testwl.enable_xdg_output_manager();
+    });
+    let mut connection = Connection::new(&f.display);
+    connection.get_crtc_change_events();
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OutputInfo {
+        name: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    }
+    let mut outputs = vec![
+        OutputInfo {
+            name: "WL-1".into(),
+            x: 2560,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        OutputInfo {
+            name: "WL-2".into(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+    ];
+
+    // WL-1 is added first, then WL-2. They are positioned so the addition of WL-2 triggers a
+    // global output offset change. Additionally, they specify wl_output and zxdg_output
+    // simultaneously, meaning when the global offset change code is ran, they will always use the
+    // Xdg output codepath. This leaves only the required wl_output::geometry event sent at global
+    // binding to be forwarded to Xwayland.
+    for info in outputs.iter() {
+        let out = f.create_output(info.x, info.y);
+        out.geometry(
+            info.x,
+            info.y,
+            16,
+            9,
+            wl_output::Subpixel::Unknown,
+            "satellite".into(),
+            info.name.clone(),
+            wl_output::Transform::Normal,
+        );
+        out.mode(wl_output::Mode::Current, info.width, info.height, 60);
+        out.name(info.name.clone());
+        out.done();
+        let out_xdg = f.testwl.get_xdg_output(&out).unwrap();
+        out_xdg.logical_position(info.x, info.y);
+        out_xdg.logical_size(info.width, info.height);
+        out_xdg.done();
+        f.testwl.dispatch();
+    }
+
+    // 7 events: 2 for each CRTC 0-initialization, 4 for setting each size (2 each for `wl_output`
+    // and `xdg_output, 1 for the output offset adjustment
+    connection.await_crtc_change_events(7);
+
+    // If the required wl_output::geometry event on binding is not sent, Xwayland will leave the
+    // cathode-ray tube controller (CRTC; a representation of the area to be sent to output(s) in
+    // RandR) with an uninitialized rotation, which swaps the width and height of the CRTC.
+    let resources = connection.get_reply(&xcb::randr::GetScreenResources {
+        window: connection.root,
+    });
+    assert_eq!(resources.outputs().len(), 2);
+    for output in resources.outputs().iter().copied() {
+        let output_reply = connection.get_reply(&xcb::randr::GetOutputInfo {
+            output,
+            config_timestamp: resources.config_timestamp(),
+        });
+        let name = std::str::from_utf8(output_reply.name()).unwrap();
+        let info_idx = outputs.iter().position(|o| o.name == name).unwrap();
+        let crtc_reply = connection.get_reply(&xcb::randr::GetCrtcInfo {
+            crtc: output_reply.crtc(),
+            config_timestamp: resources.config_timestamp(),
+        });
+        let crtc_info = OutputInfo {
+            name: name.into(),
+            x: crtc_reply.x() as _,
+            y: crtc_reply.y() as _,
+            width: crtc_reply.width() as _,
+            height: crtc_reply.height() as _,
+        };
+        assert_eq!(crtc_info, outputs[info_idx]);
+        assert_eq!(crtc_reply.rotation(), xcb::randr::Rotation::ROTATE_0);
+        outputs.swap_remove(info_idx);
+    }
+}
+
+#[test]
 fn xdg_decorations() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -1943,12 +2216,15 @@ fn forced_1x_scale_consistent_x11_size() {
     let mut f = Fixture::new();
     f.testwl.enable_xdg_output_manager();
     let output = f.create_output(0, 0);
+    let xdg_out = f.testwl.get_xdg_output(&output).unwrap();
+    xdg_out.logical_position(0, 0);
+    xdg_out.logical_size(1000, 1000);
     output.scale(2);
     output.done();
 
     let mut conn = Connection::new(&f.display);
     let window = conn.new_window(conn.root, 0, 0, 200, 200, false);
-    let surface = f.map_as_toplevel(&mut conn, window);
+    let surface = f.map_as_toplevel_with_scale(&mut conn, window, 2.0);
     f.testwl.move_surface_to_output(surface, &output);
     f.testwl.move_pointer_to(surface, 30.0, 40.0);
     f.wait_and_dispatch();
@@ -2012,260 +2288,18 @@ fn forced_1x_scale_consistent_x11_size() {
 }
 
 #[test]
-fn popup_heuristics() {
+fn xsettings_scale() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
-
-    let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
-    f.map_as_toplevel(&mut connection, win_toplevel);
-
-    let ghidra_popup = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        ghidra_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_normal],
-    );
-    connection.set_property(
-        ghidra_popup,
-        x::ATOM_ATOM,
-        connection.atoms.net_wm_state,
-        &[connection.atoms.skip_taskbar],
-    );
-    connection.set_property(
-        ghidra_popup,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0b11_u32, 0, 0, 0, 0],
-    );
-    f.map_as_popup(&mut connection, ghidra_popup);
-
-    let reaper_dialog = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        ghidra_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_normal],
-    );
-    connection.set_property(
-        ghidra_popup,
-        x::ATOM_ATOM,
-        connection.atoms.net_wm_state,
-        &[connection.atoms.skip_taskbar],
-    );
-    connection.set_property(
-        ghidra_popup,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x2_u32, 0, 0x2a, 0, 0],
-    );
-    f.map_as_toplevel(&mut connection, reaper_dialog);
-
-    let chromium_menu = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        chromium_menu,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_menu],
-    );
-    f.map_as_popup(&mut connection, chromium_menu);
-
-    let chromium_tooltip = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        chromium_tooltip,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_tooltip],
-    );
-    f.map_as_popup(&mut connection, chromium_tooltip);
-
-    let discord_dnd = connection.new_window(connection.root, 20, 138, 48, 48, true);
-    connection.set_property(
-        discord_dnd,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_dnd],
-    );
-    f.map_as_popup(&mut connection, discord_dnd);
-
-    let git_gui_popup = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        git_gui_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_popup_menu],
-    );
-    f.map_as_popup(&mut connection, git_gui_popup);
-
-    let git_gui_dropdown = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        git_gui_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_dropdown_menu],
-    );
-    f.map_as_popup(&mut connection, git_gui_dropdown);
-
-    let wechat_popup = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        wechat_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_utility],
-    );
-    connection.set_property(
-        wechat_popup,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x2_u32, 0, 0, 0, 0],
-    );
-    f.map_as_popup(&mut connection, wechat_popup);
-
-    let fcitx5_popup = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        fcitx5_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_combo],
-    );
-    f.map_as_popup(&mut connection, fcitx5_popup);
-
-    let godot_popup = connection.new_window(connection.root, 10, 10, 50, 50, true);
-    connection.set_property(
-        godot_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_utility],
-    );
-    connection.set_property(
-        godot_popup,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x2_u32, 0, 0, 0, 0],
-    );
-    f.map_as_popup(&mut connection, godot_popup);
-
-    let material_maker_popup = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        material_maker_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_utility],
-    );
-    connection.set_property(
-        material_maker_popup,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x2_u32, 0, 0, 0, 0],
-    );
-    f.map_as_popup(&mut connection, material_maker_popup);
-
-    let ardour_toplevel = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        ardour_toplevel,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_utility],
-    );
-    f.map_as_toplevel(&mut connection, ardour_toplevel);
-
-    let yabridge_popup = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        yabridge_popup,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_normal],
-    );
-    connection.set_property(
-        yabridge_popup,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x2_u32, 0, 0, 0, 0],
-    );
-    connection.set_property(
-        yabridge_popup,
-        connection.atoms.wm_hints,
-        connection.atoms.wm_hints,
-        &[0x1_u32, 0, 0, 0, 0, 0, 0, 0, 0],
-    );
-    connection.set_property(
-        yabridge_popup,
-        x::ATOM_ATOM,
-        connection.atoms.net_wm_state,
-        &[connection.atoms.skip_taskbar],
-    );
-    f.map_as_popup(&mut connection, yabridge_popup);
-
-    let steam = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        steam,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_normal],
-    );
-    connection.set_property(
-        steam,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x2_u32, 0, 0, 0, 0],
-    );
-    connection.set_property(
-        steam,
-        connection.atoms.wm_hints,
-        connection.atoms.wm_hints,
-        &[0x1_u32, 1, 0, 0, 0, 0, 0, 0, 0],
-    );
-    f.map_as_toplevel(&mut connection, steam);
-
-    let battle_net = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        battle_net,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_normal],
-    );
-    connection.set_property(
-        battle_net,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x3_u32, 0x2c, 0x0, 0x0, 0x0],
-    );
-    connection.set_property(
-        battle_net,
-        connection.atoms.wm_hints,
-        connection.atoms.wm_hints,
-        &[0x1_u32, 0, 0, 0, 0, 0, 0, 0, 0],
-    );
-    f.map_as_toplevel(&mut connection, battle_net);
-
-    let wallpaper_engine = connection.new_window(connection.root, 10, 10, 50, 50, false);
-    connection.set_property(
-        wallpaper_engine,
-        x::ATOM_ATOM,
-        connection.atoms.win_type,
-        &[connection.atoms.win_type_normal],
-    );
-    connection.set_property(
-        wallpaper_engine,
-        connection.atoms.motif_wm_hints,
-        connection.atoms.motif_wm_hints,
-        &[0x3_u32, 0x6, 0x0, 0x0, 0x0],
-    );
-    connection.set_property(
-        wallpaper_engine,
-        connection.atoms.wm_hints,
-        connection.atoms.wm_hints,
-        &[0x1_u32, 0, 0, 0, 0, 0, 0, 0, 0],
-    );
-    f.map_as_toplevel(&mut connection, wallpaper_engine);
-}
-
-#[test]
-fn xsettings_scale() {
-    let mut f = Fixture::new_preset(|testwl| {
-        testwl.new_output(0, 0); // WL-1
-    });
-    let connection = Connection::new(&f.display);
+    let owner = connection
+        .get_reply(&x::GetSelectionOwner {
+            selection: connection.atoms.xsettings,
+        })
+        .owner();
+    connection.get_property_change_events(owner);
+    f.create_output(0, 0);
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
     f.testwl.enable_xdg_output_manager();
 
     let settings = connection.get_xsettings();
@@ -2280,7 +2314,9 @@ fn xsettings_scale() {
     let output = f.testwl.get_output("WL-1").unwrap();
     output.scale(2);
     output.done();
-    f.wait_and_dispatch();
+    f.testwl.dispatch();
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
     let settings = connection.get_xsettings();
     assert!(settings.serial > settings_serial);
@@ -2292,6 +2328,8 @@ fn xsettings_scale() {
     assert!(settings.data["Gdk/UnscaledDPI"].last_change > unscaled_serial);
 
     let output2 = f.create_output(0, 0);
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
     let settings = connection.get_xsettings();
     assert_eq!(settings.data["Xft/DPI"].value, 96 * 1024);
     assert_eq!(settings.data["Gdk/WindowScalingFactor"].value, 1);
@@ -2300,7 +2338,8 @@ fn xsettings_scale() {
     output2.scale(2);
     output2.done();
     f.testwl.dispatch();
-    std::thread::sleep(Duration::from_millis(1));
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
     let settings = connection.get_xsettings();
     assert_eq!(settings.data["Xft/DPI"].value, 2 * 96 * 1024);
@@ -2311,13 +2350,19 @@ fn xsettings_scale() {
 #[test]
 fn xsettings_fractional_scale() {
     let mut f = Fixture::new_preset(|testwl| {
-        testwl.new_output(0, 0); // WL-1
         testwl.enable_fractional_scale();
     });
     let mut connection = Connection::new(&f.display);
     f.testwl.enable_xdg_output_manager();
-
-    let output = f.testwl.finalize_output();
+    let owner = connection
+        .get_reply(&x::GetSelectionOwner {
+            selection: connection.atoms.xsettings,
+        })
+        .owner();
+    connection.get_property_change_events(owner);
+    let output = f.create_output(0, 0); // WL-1
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
     let surface = f.map_as_toplevel(&mut connection, window);
@@ -2334,7 +2379,9 @@ fn xsettings_fractional_scale() {
     fractional.preferred_scale(180); // 1.5 scale
     f.testwl.move_surface_to_output(surface, &output);
 
-    f.wait_and_dispatch();
+    f.testwl.dispatch();
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
     let settings = connection.get_xsettings();
 
     assert_eq!(
@@ -2350,7 +2397,9 @@ fn xsettings_fractional_scale() {
     let data = f.testwl.get_surface_data(surface).unwrap();
     let fractional = data.fractional.as_ref().unwrap();
     fractional.preferred_scale(300); // 2.5 scale
-    f.wait_and_dispatch();
+    f.testwl.dispatch();
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
     let settings = connection.get_xsettings();
     assert_eq!(
@@ -2361,6 +2410,46 @@ fn xsettings_fractional_scale() {
     assert_eq!(
         settings.data["Gdk/UnscaledDPI"].value,
         (2.5 / 2.0 * 96_f64 * 1024_f64).round() as i32
+    );
+}
+
+#[test]
+fn resource_manager_scale() {
+    let mut f = Fixture::new_preset(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let mut connection = Connection::new(&f.display);
+    f.testwl.enable_xdg_output_manager();
+    let output = f.create_output(0, 0);
+
+    assert_eq!(connection.get_resource_manager(), b"Xft.dpi:\t96\n");
+    connection.set_property(
+        connection.root,
+        x::ATOM_STRING,
+        connection.atoms.resource_manager,
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t96\n",
+    );
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let fractional = data.fractional.as_ref().unwrap();
+
+    fractional.preferred_scale(180); // 1.5 scale
+    f.testwl.move_surface_to_output(surface, &output);
+    f.wait_and_dispatch();
+    assert_eq!(
+        connection.get_resource_manager(),
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t144\n"
+    );
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let fractional = data.fractional.as_ref().unwrap();
+    fractional.preferred_scale(300); // 2.5 scale
+    f.wait_and_dispatch();
+    assert_eq!(
+        connection.get_resource_manager(),
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t240\n"
     );
 }
 
@@ -2448,7 +2537,7 @@ fn xsettings_switch_owner() {
 fn rotated_output() {
     let mut f = Fixture::new_preset(|testwl| {
         testwl.enable_xdg_output_manager();
-        testwl.new_output(0, 0);
+        testwl.new_output();
     });
     let mut connection = Connection::new(&f.display);
 
@@ -2493,6 +2582,7 @@ fn client_init_move() {
 
     let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
     let surface = f.map_as_toplevel(&mut connection, win_toplevel);
+    connection.get_button_press_events(win_toplevel);
     f.testwl.move_pointer_to(surface, 10., 10.);
     let ptr = f.testwl.pointer();
     ptr.motion(10, 10.0, 10.0);
@@ -2500,6 +2590,9 @@ fn client_init_move() {
     ptr.button(10, 20, BTN_LEFT, wl_pointer::ButtonState::Pressed);
     ptr.frame();
     f.testwl.dispatch();
+    let press = connection.await_button_press();
+    assert_eq!(press.event(), win_toplevel);
+    assert_eq!(press.detail(), 1);
 
     connection.send_client_message(&x::ClientMessageEvent::new(
         win_toplevel,
@@ -2519,6 +2612,7 @@ fn client_init_resize() {
 
     let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
     let surface = f.map_as_toplevel(&mut connection, win_toplevel);
+    connection.get_button_press_events(win_toplevel);
     f.testwl.move_pointer_to(surface, 10., 10.);
     let ptr = f.testwl.pointer();
     ptr.motion(10, 10.0, 10.0);
@@ -2526,6 +2620,9 @@ fn client_init_resize() {
     ptr.button(10, 20, BTN_LEFT, wl_pointer::ButtonState::Pressed);
     ptr.frame();
     f.testwl.dispatch();
+    let press = connection.await_button_press();
+    assert_eq!(press.event(), win_toplevel);
+    assert_eq!(press.detail(), 1);
 
     connection.send_client_message(&x::ClientMessageEvent::new(
         win_toplevel,

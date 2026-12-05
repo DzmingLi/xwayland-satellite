@@ -145,11 +145,10 @@ impl<S: X11Selection, T: SelectionType> SelectionState<S, T> {
             inner: SelectionSource::Control { inner, published },
             ..
         }) = &mut self.source
+            && !*published
         {
-            if !*published {
-                T::set_control_selection(&device.0, Some(inner));
-                *published = true;
-            }
+            T::set_control_selection(&device.0, Some(inner));
+            *published = true;
         }
         T::get_events(world).control.subscribe(device);
     }
