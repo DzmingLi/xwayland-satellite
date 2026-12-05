@@ -20,6 +20,7 @@ pub trait XConnection: Sized + 'static {
     fn set_window_dims(&mut self, window: x::Window, dims: PendingSurfaceState) -> bool;
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
     fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
+    fn send_take_focus(&mut self, window: x::Window);
     fn close_window(&mut self, window: x::Window);
     fn unmap_window(&mut self, window: x::Window);
     fn raise_to_top(&mut self, window: x::Window);
@@ -57,7 +58,7 @@ pub const fn timespec_from_millis(millis: u64) -> Timespec {
     let d = std::time::Duration::from_millis(millis);
     Timespec {
         tv_sec: d.as_secs() as i64,
-        tv_nsec: d.subsec_nanos() as i64,
+        tv_nsec: d.subsec_nanos() as _,
     }
 }
 
@@ -110,6 +111,8 @@ pub fn main(mut data: impl RunData) -> Option<()> {
 
     // Now that Xwayland spawned and got the listenfds, we can close them here.
     drop(fds);
+    // Close our copy of the WM socket so Xwayland exiting produces EOF on xsock_wl.
+    drop(xsock_xwl);
 
     let xwl_pid = xwayland.id();
 
@@ -213,7 +216,7 @@ pub fn main(mut data: impl RunData) -> Option<()> {
 
     #[cfg(feature = "systemd")]
     {
-        match sd_notify::notify(true, &[sd_notify::NotifyState::Ready]) {
+        match sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
             Ok(()) => info!("Successfully notified systemd of ready state."),
             Err(e) => log::warn!("Systemd notify failed: {e:?}"),
         }
@@ -239,6 +242,11 @@ pub fn main(mut data: impl RunData) -> Option<()> {
 
         if let Some(scale) = server_state.new_global_scale() {
             xstate.update_global_scale(scale);
+        }
+
+        // Synchronous X11 replies can buffer events without leaving the socket readable.
+        if xstate.handle_events(&mut server_state) {
+            continue;
         }
 
         match poll(&mut fds, None) {

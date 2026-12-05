@@ -1,5 +1,4 @@
 use std::collections::{hash_map, HashMap, HashSet};
-#[rustversion::since(1.87)]
 use std::io::PipeWriter;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -604,10 +603,23 @@ impl Server {
     /// This function must be called after the globals have been dispatched in order to use the
     /// output on the server side created by `new_output` (this function's return value).
     #[track_caller]
-    pub fn finalize_output(&mut self) -> WlOutput {
+    pub fn finalize_output(&mut self, x: i32, y: i32) -> WlOutput {
         let output_s = self.state.last_output.take().expect("No new outputs");
         let output_data = self.state.outputs.get_mut(&output_s).unwrap();
         output_data.global_id = self.state.last_output_global.take();
+        output_s.geometry(
+            x,
+            y,
+            0,
+            0,
+            wl_output::Subpixel::None,
+            "xwls".to_string(),
+            "fake monitor".to_string(),
+            wl_output::Transform::Normal,
+        );
+        output_s.mode(wl_output::Mode::Current, 1000, 1000, 0);
+        output_s.done();
+        self.dispatch();
         output_s
     }
 
@@ -806,9 +818,8 @@ impl Server {
         self.display.flush_clients().unwrap();
     }
 
-    pub fn new_output(&mut self, x: i32, y: i32) {
-        self.state.last_output_global =
-            Some(self.dh.create_global::<State, WlOutput, _>(4, (x, y)));
+    pub fn new_output(&mut self) {
+        self.state.last_output_global = Some(self.dh.create_global::<State, WlOutput, _>(4, ()));
         self.display.flush_clients().unwrap();
     }
 
@@ -817,6 +828,10 @@ impl Server {
             .outputs
             .iter()
             .find_map(|(output, data)| (data.name == name).then_some(output.clone()))
+    }
+
+    pub fn get_xdg_output(&mut self, output: &WlOutput) -> Option<ZxdgOutputV1> {
+        self.state.outputs[output].xdg.clone()
     }
 
     pub fn move_output(&mut self, output: &WlOutput, x: i32, y: i32) {
@@ -846,10 +861,14 @@ impl Server {
         self.display.flush_clients().unwrap();
     }
 
-    pub fn enable_xdg_output_manager(&mut self) {
+    pub fn enable_xdg_output_manager_version(&mut self, version: u32) {
         self.dh
-            .create_global::<State, ZxdgOutputManagerV1, _>(3, ());
+            .create_global::<State, ZxdgOutputManagerV1, _>(version, ());
         self.display.flush_clients().unwrap();
+    }
+
+    pub fn enable_xdg_output_manager(&mut self) {
+        self.enable_xdg_output_manager_version(3);
     }
 
     pub fn move_xdg_output(&mut self, output: &WlOutput, x: i32, y: i32) {
@@ -1003,34 +1022,7 @@ fn send_offer_data(items: &[PasteData], mime: &str, fd: OwnedFd) {
         .iter()
         .find(|item| item.mime_type == mime)
         .unwrap_or_else(|| panic!("Invalid mime type: {mime}"));
-    TransferFd::from(fd).write_all(&item.data).unwrap();
-}
-
-#[rustversion::since(1.87)]
-pub struct TransferFd(PipeWriter);
-#[rustversion::since(1.87)]
-impl From<OwnedFd> for TransferFd {
-    fn from(value: OwnedFd) -> Self {
-        Self(PipeWriter::from(value))
-    }
-}
-
-#[rustversion::before(1.87)]
-pub struct TransferFd(UnixStream);
-#[rustversion::before(1.87)]
-impl From<OwnedFd> for TransferFd {
-    fn from(value: OwnedFd) -> Self {
-        Self(UnixStream::from(value))
-    }
-}
-
-impl Write for TransferFd {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
+    PipeWriter::from(fd).write_all(&item.data).unwrap();
 }
 
 simple_global_dispatch!(WlShm);
@@ -1129,9 +1121,6 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for State {
         match request {
             zxdg_output_manager_v1::Request::GetXdgOutput { id, output } => {
                 let xdg = data_init.init(id, output.clone());
-                xdg.logical_position(0, 0);
-                xdg.logical_size(1000, 1000);
-                xdg.done();
                 state.outputs.get_mut(&output).unwrap().xdg = Some(xdg);
             }
             other => todo!("unhandled request: {other:?}"),
@@ -1158,30 +1147,19 @@ impl Dispatch<ZxdgOutputV1, WlOutput> for State {
     }
 }
 
-impl GlobalDispatch<WlOutput, (i32, i32)> for State {
+impl GlobalDispatch<WlOutput, ()> for State {
     fn bind(
         state: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         resource: wayland_server::New<WlOutput>,
-        &(x, y): &(i32, i32),
+        _: &(),
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let output = data_init.init(resource, ());
-        output.geometry(
-            x,
-            y,
-            0,
-            0,
-            wl_output::Subpixel::None,
-            "xwls".to_string(),
-            "fake monitor".to_string(),
-            wl_output::Transform::Normal,
-        );
         state.output_counter += 1;
         let name = format!("WL-{}", state.output_counter);
         output.name(name.clone());
-        output.mode(wl_output::Mode::Current, 1000, 1000, 0);
         output.done();
         state.outputs.insert(
             output.clone(),
@@ -1736,20 +1714,28 @@ impl Dispatch<XdgToplevel, SurfaceId> for State {
                 let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
                     unreachable!();
                 };
-                toplevel.min_size = Some(Vec2 {
-                    x: width,
-                    y: height,
-                });
+                toplevel.min_size = if width > 0 || height > 0 {
+                    Some(Vec2 {
+                        x: width,
+                        y: height,
+                    })
+                } else {
+                    None
+                };
             }
             xdg_toplevel::Request::SetMaxSize { width, height } => {
                 let data = state.surfaces.get_mut(surface_id).unwrap();
                 let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
                     unreachable!();
                 };
-                toplevel.max_size = Some(Vec2 {
-                    x: width,
-                    y: height,
-                });
+                toplevel.max_size = if width > 0 || height > 0 {
+                    Some(Vec2 {
+                        x: width,
+                        y: height,
+                    })
+                } else {
+                    None
+                };
             }
             xdg_toplevel::Request::SetFullscreen { .. } => {
                 let data = state.surfaces.get_mut(surface_id).unwrap();
